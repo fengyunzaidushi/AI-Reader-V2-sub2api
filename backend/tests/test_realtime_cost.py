@@ -223,15 +223,22 @@ async def test_openai_responses_generate_uses_instructions_and_parses_usage():
         result, usage = await client.generate(
             system="Extract JSON.", prompt="Text.", format={"type": "object"}
         )
+        first_post = mock_ctx.post.await_args
+
+        client.instructions = ""
+        await client.generate(system="Extract JSON.", prompt="Text.")
+        empty_instructions_payload = mock_ctx.post.await_args.kwargs["json"]
 
     assert result == {"events": []}
     assert usage == LlmUsage(prompt_tokens=120, completion_tokens=30, total_tokens=150)
-    url = mock_ctx.post.await_args.args[0]
-    payload = mock_ctx.post.await_args.kwargs["json"]
+    url = first_post.args[0]
+    payload = first_post.kwargs["json"]
     assert url == "https://api.example.com/v1/responses"
-    assert payload["input"] == "Text."
-    assert "Use concise Chinese." in payload["instructions"]
+    assert payload["input"] == "Extract JSON.\n\n用户请求：\nText."
+    assert payload["instructions"] == "Use concise Chinese."
     assert payload["text"] == {"format": {"type": "json_object"}}
+
+    assert empty_instructions_payload["instructions"] == ""
 
 
 def test_cost_accumulation_formula():

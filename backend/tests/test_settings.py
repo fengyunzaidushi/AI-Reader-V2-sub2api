@@ -7,11 +7,14 @@ import pytest
 from httpx import ConnectError, Request
 
 from src.api.routes.settings import (
+    CloudModelsRequest,
     SwitchModeRequest,
     ValidateCloudRequest,
     _check_ollama,
+    _extract_model_ids,
     _get_total_ram_gb,
     get_cloud_providers,
+    get_cloud_models,
     get_hardware,
     get_model_recommendations,
     restore_defaults,
@@ -302,6 +305,36 @@ def test_cloud_providers_have_required_fields():
         assert "name" in p
         assert "base_url" in p
         assert "default_model" in p
+
+
+def test_extract_model_ids_accepts_openai_and_compatible_shapes():
+    """The model selector accepts IDs from OpenAI and common compatible APIs."""
+    assert _extract_model_ids({"data": [{"id": "gpt-4.1"}, {"id": "gpt-5-mini"}]}) == ["gpt-4.1", "gpt-5-mini"]
+    assert _extract_model_ids({"models": [{"name": "qwen-max"}, "qwen-plus"]}) == ["qwen-max", "qwen-plus"]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_get_cloud_models_uses_openai_models_endpoint():
+    """Cloud model discovery should retrieve and normalize GET /models results."""
+    req = CloudModelsRequest(
+        base_url="https://api.example.com/v1", api_key="sk-test", provider="openai"
+    )
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = {"data": [{"id": "gpt-5-mini"}, {"id": "gpt-4.1"}]}
+
+    with patch("src.api.routes.settings.httpx.AsyncClient") as mock_cls:
+        mock_client = AsyncMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        mock_client.get = AsyncMock(return_value=mock_response)
+        mock_cls.return_value = mock_client
+
+        result = await get_cloud_models(req)
+
+    assert result == {"models": ["gpt-4.1", "gpt-5-mini"]}
+    assert mock_client.get.await_args.args[0] == "https://api.example.com/v1/models"
+    assert mock_client.get.await_args.kwargs["headers"] == {"Authorization": "Bearer sk-test"}
 
 
 # ── Cloud API validation ────────────────────────────

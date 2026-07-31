@@ -224,6 +224,17 @@ export function validateCloudApi(
   })
 }
 
+export function fetchCloudModels(
+  base_url: string,
+  api_key: string,
+  provider: string,
+): Promise<{ models: string[]; error?: string }> {
+  return apiFetch("/settings/cloud/models", {
+    method: "POST",
+    body: JSON.stringify({ base_url, api_key, provider }),
+  })
+}
+
 export function fetchSettings(): Promise<{
   settings: {
     llm_provider: string

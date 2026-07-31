@@ -222,6 +222,12 @@ class ValidateCloudRequest(BaseModel):
     api_mode: Literal["chat_completions", "responses"] = "chat_completions"
 
 
+class CloudModelsRequest(BaseModel):
+    base_url: str
+    api_key: str = ""
+    provider: str = ""
+
+
 class SwitchModeRequest(BaseModel):
     mode: str  # "ollama" or "openai"
     ollama_model: str | None = None
@@ -551,6 +557,95 @@ async def save_cloud_config(req: CloudConfigRequest):
     await detect_and_update_context_window()
 
     return {"success": True, "storage": storage}
+
+
+async def _load_matching_saved_api_key(base_url: str) -> str:
+    """Reuse a saved key only for its configured endpoint."""
+    from src.db.sqlite_db import get_connection
+    from src.infra.secret_store import load_api_key
+
+    conn = await get_connection()
+    try:
+        row = await conn.execute(
+            "SELECT value FROM app_settings WHERE key='cloud_base_url'"
+        )
+        result = await row.fetchone()
+    finally:
+        await conn.close()
+
+    saved_base_url = result[0].rstrip("/") if result and result[0] else ""
+    if saved_base_url != base_url.rstrip("/"):
+        return ""
+    return await load_api_key() or ""
+
+
+def _extract_model_ids(payload: dict) -> list[str]:
+    """Normalize OpenAI-compatible and Anthropic model-list payloads."""
+    entries = payload.get("data", payload.get("models", []))
+    if isinstance(entries, dict):
+        entries = entries.get("data", entries.get("models", []))
+    if not isinstance(entries, list):
+        return []
+
+    model_ids: set[str] = set()
+    for entry in entries:
+        if isinstance(entry, str):
+            model_id = entry
+        elif isinstance(entry, dict):
+            model_id = entry.get("id") or entry.get("name") or entry.get("model")
+        else:
+            continue
+        if isinstance(model_id, str) and model_id.strip():
+            model_ids.add(model_id.strip())
+    return sorted(model_ids, key=str.casefold)
+
+
+@router.post("/cloud/models")
+async def get_cloud_models(req: CloudModelsRequest):
+    """Retrieve model IDs from a configured provider without exposing its key to the UI."""
+    base_url = req.base_url.strip().rstrip("/")
+    if not base_url:
+        return {"models": [], "error": "Base URL 不能为空"}
+
+    is_local = _is_local_base_url(base_url)
+    api_key = req.api_key.strip() or await _load_matching_saved_api_key(base_url)
+    if not api_key and not is_local:
+        return {"models": [], "error": "请先输入 API Key，或保存与该 Base URL 对应的配置"}
+
+    is_anthropic = req.provider == "anthropic" or "anthropic.com" in base_url
+    headers = (
+        {"x-api-key": api_key or "local-no-auth", "anthropic-version": "2023-06-01"}
+        if is_anthropic
+        else {"Authorization": f"Bearer {api_key or 'local-no-auth'}"}
+    )
+    endpoint = f"{base_url}/v1/models" if is_anthropic else f"{base_url}/models"
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0, trust_env=True) as client:
+            response = await client.get(endpoint, headers=headers)
+    except httpx.ConnectError:
+        return {"models": [], "error": f"无法连接到 {base_url}"}
+    except httpx.TimeoutException:
+        return {"models": [], "error": "获取模型列表超时（15秒）"}
+    except Exception as exc:
+        return {"models": [], "error": str(exc)[:200]}
+
+    if response.status_code == 401:
+        return {"models": [], "error": "API Key 无效（401 Unauthorized）"}
+    if response.status_code == 403:
+        return {"models": [], "error": "当前 API Key 无权读取模型列表（403 Forbidden）"}
+    if response.status_code == 404:
+        return {"models": [], "error": "该服务未提供 /models 接口，请手动输入模型名"}
+    if response.status_code != 200:
+        return {"models": [], "error": f"服务器返回 {response.status_code}"}
+
+    try:
+        models = _extract_model_ids(response.json())
+    except ValueError:
+        return {"models": [], "error": "模型列表响应不是有效 JSON"}
+    if not models:
+        return {"models": [], "error": "服务未返回可用模型"}
+    return {"models": models}
 
 
 def _is_local_base_url(url: str) -> bool:

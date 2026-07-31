@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { useNavigate } from "react-router-dom"
-import { apiFetch, checkEnvironment, startOllama, fetchModelRecommendations, pullOllamaModel, setDefaultModel, fetchCloudProviders, fetchCloudConfig, saveCloudConfig, validateCloudApi, fetchNovels, exportNovelUrl, previewImport, confirmDataImport, fetchSettings, switchLlmMode, fetchRunningTasks, restoreDefaults, fetchBudget, setBudget, fetchAnalysisRecords, fetchCostDetail, costDetailCsvUrl, downloadBackupExport, previewBackupImport, confirmBackupImport, runModelBenchmark, fetchBenchmarkHistory, deleteBenchmarkRecord } from "@/api/client"
+import { apiFetch, checkEnvironment, startOllama, fetchModelRecommendations, pullOllamaModel, setDefaultModel, fetchCloudProviders, fetchCloudConfig, saveCloudConfig, validateCloudApi, fetchCloudModels, fetchNovels, exportNovelUrl, previewImport, confirmDataImport, fetchSettings, switchLlmMode, fetchRunningTasks, restoreDefaults, fetchBudget, setBudget, fetchAnalysisRecords, fetchCostDetail, costDetailCsvUrl, downloadBackupExport, previewBackupImport, confirmBackupImport, runModelBenchmark, fetchBenchmarkHistory, deleteBenchmarkRecord } from "@/api/client"
 import type { BenchmarkResult, BenchmarkRecord, EnvironmentCheck, OllamaModel, ModelRecommendation, CloudProvider, CloudConfig, Novel, ImportPreview, AnalysisRecord, CostDetailResponse, BackupPreview, BackupImportResult } from "@/api/types"
 import { useReadingSettingsStore, FONT_SIZE_MAP, LINE_HEIGHT_MAP } from "@/stores/readingSettingsStore"
 import { novelPath } from "@/lib/novelPaths"
@@ -116,10 +116,17 @@ export default function SettingsPage() {
   const [cloudApiKey, setCloudApiKey] = useState("")
   const [cloudApiMode, setCloudApiMode] = useState<"chat_completions" | "responses">("chat_completions")
   const [cloudInstructions, setCloudInstructions] = useState("")
+  const [discoveredCloudModels, setDiscoveredCloudModels] = useState<string[]>([])
+  const [cloudModelsLoading, setCloudModelsLoading] = useState(false)
+  const [cloudModelsError, setCloudModelsError] = useState<string | null>(null)
   const [cloudSaving, setCloudSaving] = useState(false)
   const [cloudValidating, setCloudValidating] = useState(false)
   const [cloudValidResult, setCloudValidResult] = useState<{ valid: boolean; error?: string; warning?: string } | null>(null)
   const [cloudSaveMsg, setCloudSaveMsg] = useState<string | null>(null)
+  const savedCloudKeyMatchesBaseUrl = Boolean(
+    cloudConfig?.has_api_key
+    && cloudConfig.base_url.trim().replace(/\/+$/, "") === cloudBaseUrl.trim().replace(/\/+$/, ""),
+  )
 
   // Mode tab & advanced settings
   // viewTab: which tab panel is visible (pure UI navigation)
@@ -229,6 +236,8 @@ export default function SettingsPage() {
     (providerId: string) => {
       setCloudProvider(providerId)
       setCloudValidResult(null)
+      setCloudModelsError(null)
+      setDiscoveredCloudModels([])
       setIsCustomModel(false)
       const preset = cloudProviders.find((p) => p.id === providerId)
       if (preset) {
@@ -251,6 +260,24 @@ export default function SettingsPage() {
       setCloudValidating(false)
     }
   }, [cloudBaseUrl, cloudApiKey, cloudProvider, cloudModel, cloudApiMode])
+
+  const handleFetchCloudModels = useCallback(async () => {
+    setCloudModelsLoading(true)
+    setCloudModelsError(null)
+    try {
+      const result = await fetchCloudModels(cloudBaseUrl, cloudApiKey, cloudProvider)
+      if (result.error) {
+        setCloudModelsError(result.error)
+        return
+      }
+      setDiscoveredCloudModels(result.models)
+      setIsCustomModel(false)
+    } catch {
+      setCloudModelsError("获取模型列表失败")
+    } finally {
+      setCloudModelsLoading(false)
+    }
+  }, [cloudBaseUrl, cloudApiKey, cloudProvider])
 
   const handleSaveCloud = useCallback(async () => {
     setCloudSaving(true)
@@ -946,7 +973,11 @@ export default function SettingsPage() {
                       <input
                         className="w-full border rounded px-2 py-1.5 text-sm bg-background font-mono"
                         value={cloudBaseUrl}
-                        onChange={(e) => setCloudBaseUrl(e.target.value)}
+                        onChange={(e) => {
+                          setCloudBaseUrl(e.target.value)
+                          setDiscoveredCloudModels([])
+                          setCloudModelsError(null)
+                        }}
                         placeholder="https://api.example.com/v1"
                       />
                     </div>
@@ -954,7 +985,10 @@ export default function SettingsPage() {
                     {/* Model */}
                     {(() => {
                       const selectedProvider = cloudProviders.find((p) => p.id === cloudProvider)
-                      const hasPresets = selectedProvider?.models && selectedProvider.models.length > 0
+                      const modelOptions = discoveredCloudModels.length > 0
+                        ? discoveredCloudModels
+                        : selectedProvider?.models ?? []
+                      const hasPresets = modelOptions.length > 0
                       return (
                         <div>
                           <span className="text-sm block mb-1.5">模型</span>
@@ -971,7 +1005,10 @@ export default function SettingsPage() {
                                 }
                               }}
                             >
-                              {selectedProvider!.models!.map((m) => (
+                              {cloudModel && !modelOptions.includes(cloudModel) && (
+                                <option value={cloudModel}>{cloudModel}（当前）</option>
+                              )}
+                              {modelOptions.map((m) => (
                                 <option key={m} value={m}>{m}</option>
                               ))}
                               <option value="__custom__">自定义...</option>
@@ -1011,7 +1048,7 @@ export default function SettingsPage() {
                         className="w-full min-h-24 border rounded px-2 py-1.5 text-sm bg-background resize-y"
                         value={cloudInstructions}
                         onChange={(e) => setCloudInstructions(e.target.value)}
-                        placeholder="可选：附加到每次 AI 请求的指令"
+                        placeholder="Responses 模式下原样发送；留空则发送空字符串"
                       />
                     </div>
 
@@ -1043,6 +1080,20 @@ export default function SettingsPage() {
                           Claude API 使用独立鉴权格式，Key 将通过 x-api-key 头传递，而非 Bearer Token
                         </p>
                       )}
+                      <div className="flex items-center gap-2 mt-2">
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          onClick={handleFetchCloudModels}
+                          disabled={cloudModelsLoading || !cloudBaseUrl || (!cloudApiKey && !savedCloudKeyMatchesBaseUrl)}
+                        >
+                          {cloudModelsLoading ? "获取中..." : "获取模型"}
+                        </Button>
+                        {cloudModelsError && <span className="text-xs text-red-500">{cloudModelsError}</span>}
+                        {discoveredCloudModels.length > 0 && !cloudModelsError && (
+                          <span className="text-xs text-muted-foreground">已获取 {discoveredCloudModels.length} 个模型</span>
+                        )}
+                      </div>
                       {cloudValidResult && (
                         <p
                           className={cn(

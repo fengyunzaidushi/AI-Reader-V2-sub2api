@@ -24,7 +24,7 @@ LLM_MODEL = os.environ.get("LLM_MODEL", "")
 LLM_MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "16384"))
 # OpenAI-compatible endpoint mode: "chat_completions" (default) | "responses".
 LLM_API_MODE = os.environ.get("LLM_API_MODE", "chat_completions")
-# Optional user instructions appended to the application's system prompt.
+# User-supplied top-level instructions for the Responses API.
 LLM_INSTRUCTIONS = os.environ.get("LLM_INSTRUCTIONS", "")
 
 # API protocol format for cloud providers: "openai" (default) | "anthropic"

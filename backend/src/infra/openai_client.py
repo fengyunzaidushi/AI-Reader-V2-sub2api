@@ -221,6 +221,11 @@ class OpenAICompatibleClient:
         return f"{system}\n\n用户自定义指令：\n{self.instructions}"
 
     @staticmethod
+    def _responses_input(system: str, prompt: str) -> str:
+        """Keep application prompts in Responses input, not top-level instructions."""
+        return f"{system}\n\n用户请求：\n{prompt}"
+
+    @staticmethod
     def _responses_content(data: dict) -> str:
         """Extract text from a Responses API payload without relying on an SDK helper."""
         output_text = data.get("output_text")
@@ -274,8 +279,8 @@ class OpenAICompatibleClient:
         if self._uses_responses_api:
             payload: dict = {
                 "model": self.model,
-                "instructions": instructions,
-                "input": prompt,
+                "instructions": self.instructions,
+                "input": self._responses_input(system, prompt),
                 "temperature": temperature,
                 "max_output_tokens": effective_max,
                 "stream": False,
@@ -383,7 +388,12 @@ class OpenAICompatibleClient:
             {"role": "user", "content": prompt},
         ]
         payload = (
-            {"model": self.model, "instructions": instructions, "input": prompt, "stream": True}
+            {
+                "model": self.model,
+                "instructions": self.instructions,
+                "input": self._responses_input(system, prompt),
+                "stream": True,
+            }
             if self._uses_responses_api
             else {"model": self.model, "messages": messages, "stream": True}
         )
