@@ -202,6 +202,8 @@ export function saveCloudConfig(config: {
   base_url: string
   model: string
   api_key: string
+  api_mode?: "chat_completions" | "responses"
+  instructions?: string
 }): Promise<{ success: boolean; storage: string }> {
   return apiFetch("/settings/cloud/config", {
     method: "POST",
@@ -214,10 +216,11 @@ export function validateCloudApi(
   api_key: string,
   provider: string = "",
   model: string = "",
+  apiMode: "chat_completions" | "responses" = "chat_completions",
 ): Promise<{ valid: boolean; error?: string; warning?: string }> {
   return apiFetch("/settings/cloud/validate", {
     method: "POST",
-    body: JSON.stringify({ base_url, api_key, provider, model }),
+    body: JSON.stringify({ base_url, api_key, provider, model, api_mode: apiMode }),
   })
 }
 

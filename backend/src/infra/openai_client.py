@@ -177,12 +177,21 @@ def _get_cloud_semaphore() -> asyncio.Semaphore:
 
 
 class OpenAICompatibleClient:
-    """Async client for OpenAI-compatible APIs."""
+    """Async client for OpenAI-compatible Chat Completions and Responses APIs."""
 
-    def __init__(self, base_url: str, api_key: str, model: str):
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str,
+        api_mode: str = "chat_completions",
+        instructions: str = "",
+    ):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
+        self.api_mode = api_mode
+        self.instructions = instructions.strip()
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -202,6 +211,40 @@ class OpenAICompatibleClient:
     def _is_local_server(self) -> bool:
         return any(host in self.base_url for host in ("localhost", "127.0.0.1", "0.0.0.0"))
 
+    @property
+    def _uses_responses_api(self) -> bool:
+        return self.api_mode == "responses"
+
+    def _effective_instructions(self, system: str) -> str:
+        if not self.instructions:
+            return system
+        return f"{system}\n\n用户自定义指令：\n{self.instructions}"
+
+    @staticmethod
+    def _responses_content(data: dict) -> str:
+        """Extract text from a Responses API payload without relying on an SDK helper."""
+        output_text = data.get("output_text")
+        if isinstance(output_text, str) and output_text:
+            return output_text
+
+        parts: list[str] = []
+        for item in data.get("output", []):
+            if item.get("type") != "message":
+                continue
+            for content in item.get("content", []):
+                if content.get("type") == "output_text" and isinstance(content.get("text"), str):
+                    parts.append(content["text"])
+        return "".join(parts)
+
+    @staticmethod
+    def _responses_usage(data: dict) -> LlmUsage:
+        usage_data = data.get("usage", {})
+        return LlmUsage(
+            prompt_tokens=usage_data.get("input_tokens", 0),
+            completion_tokens=usage_data.get("output_tokens", 0),
+            total_tokens=usage_data.get("total_tokens", 0),
+        )
+
     async def generate(
         self,
         system: str,
@@ -212,29 +255,42 @@ class OpenAICompatibleClient:
         timeout: int = 120,
         num_ctx: int | None = None,  # ignored, Ollama-only
     ) -> tuple[str | dict, LlmUsage]:
-        """Call OpenAI-compatible chat completions API.
+        """Call the configured OpenAI-compatible text generation API.
 
         Returns (content, usage) tuple. Content is dict when format is given, str otherwise.
         """
         # 本地 OpenAI 兼容服务（LM Studio/vLLM/Ollama-openai）推理慢，至少给 600s
         if self._is_local_server():
             timeout = max(timeout, 600)
+        instructions = self._effective_instructions(system)
         messages = [
-            {"role": "system", "content": system},
+            {"role": "system", "content": instructions},
             {"role": "user", "content": prompt},
         ]
         # Cap max_tokens to provider limit (DeepSeek: 8192, most others: 16384+)
         effective_max = max_tokens
         if "deepseek" in self.base_url.lower():
             effective_max = min(max_tokens, 8192)
-        payload: dict = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": effective_max,
-            "stream": False,
-        }
-        if format is not None:
+        if self._uses_responses_api:
+            payload: dict = {
+                "model": self.model,
+                "instructions": instructions,
+                "input": prompt,
+                "temperature": temperature,
+                "max_output_tokens": effective_max,
+                "stream": False,
+            }
+        else:
+            payload = {
+                "model": self.model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": effective_max,
+                "stream": False,
+            }
+        if format is not None and self._uses_responses_api:
+            payload["text"] = {"format": {"type": "json_object"}}
+        elif format is not None:
             # Some providers (Zhipu GLM, Yi) don't fully support response_format
             # and may hang or error. Only use it for known-compatible providers.
             _RESPONSE_FORMAT_BLOCKLIST = ("bigmodel.cn", "lingyiwanwu.com")
@@ -249,7 +305,7 @@ class OpenAICompatibleClient:
                     httpx.Timeout(timeout, connect=10.0)
                 ) as client:
                     resp = await client.post(
-                        f"{self.base_url}/chat/completions",
+                        f"{self.base_url}/responses" if self._uses_responses_api else f"{self.base_url}/chat/completions",
                         json=payload,
                         headers=self._headers(),
                     )
@@ -265,27 +321,32 @@ class OpenAICompatibleClient:
                 ) from exc
 
         data = resp.json()
-        choices = data.get("choices", [])
-        if not choices:
-            raise LLMError("Empty choices in cloud API response")
-
-        choice = choices[0]
-        content: str = choice.get("message", {}).get("content", "")
+        if self._uses_responses_api:
+            content = self._responses_content(data)
+            finish_reason = data.get("status", "")
+            usage = self._responses_usage(data)
+        else:
+            choices = data.get("choices", [])
+            if not choices:
+                raise LLMError("Empty choices in cloud API response")
+            choice = choices[0]
+            content = choice.get("message", {}).get("content", "")
+            finish_reason = choice.get("finish_reason", "")
+            usage_data = data.get("usage", {})
+            usage = LlmUsage(
+                prompt_tokens=usage_data.get("prompt_tokens", 0),
+                completion_tokens=usage_data.get("completion_tokens", 0),
+                total_tokens=usage_data.get("total_tokens", 0),
+            )
         if not content:
             raise LLMError("Empty content in cloud API response")
 
-        finish_reason = choice.get("finish_reason", "")
-
-        # Parse token usage from OpenAI-compatible response
-        usage_data = data.get("usage", {})
-        usage = LlmUsage(
-            prompt_tokens=usage_data.get("prompt_tokens", 0),
-            completion_tokens=usage_data.get("completion_tokens", 0),
-            total_tokens=usage_data.get("total_tokens", 0),
-        )
-
         if format is not None:
-            if finish_reason == "length":
+            truncated = finish_reason == "length" or (
+                self._uses_responses_api
+                and data.get("incomplete_details", {}).get("reason") == "max_output_tokens"
+            )
+            if truncated:
                 logger.warning(
                     "Cloud API output truncated (finish_reason=length), "
                     "attempting to repair JSON (%d chars)", len(content),
@@ -309,22 +370,23 @@ class OpenAICompatibleClient:
         prompt: str,
         timeout: int = 180,
     ) -> AsyncIterator[str]:
-        """Stream tokens from OpenAI-compatible chat completions API.
+        """Stream tokens from the configured OpenAI-compatible API.
 
         Uses SSE format: `data: {...}` lines, terminated by `data: [DONE]`.
         Does NOT acquire the semaphore (same rationale as OllamaClient).
         """
         if self._is_local_server():
             timeout = max(timeout, 600)
+        instructions = self._effective_instructions(system)
         messages = [
-            {"role": "system", "content": system},
+            {"role": "system", "content": instructions},
             {"role": "user", "content": prompt},
         ]
-        payload = {
-            "model": self.model,
-            "messages": messages,
-            "stream": True,
-        }
+        payload = (
+            {"model": self.model, "instructions": instructions, "input": prompt, "stream": True}
+            if self._uses_responses_api
+            else {"model": self.model, "messages": messages, "stream": True}
+        )
 
         logger.debug("generate_stream() sending request to cloud API (no semaphore)")
         async with self._make_client(
@@ -332,7 +394,7 @@ class OpenAICompatibleClient:
         ) as client:
             async with client.stream(
                 "POST",
-                f"{self.base_url}/chat/completions",
+                f"{self.base_url}/responses" if self._uses_responses_api else f"{self.base_url}/chat/completions",
                 json=payload,
                 headers=self._headers(),
             ) as resp:
@@ -349,7 +411,10 @@ class OpenAICompatibleClient:
                         chunk = json.loads(line)
                     except json.JSONDecodeError:
                         continue
-                    delta = chunk.get("choices", [{}])[0].get("delta", {})
-                    token = delta.get("content", "")
+                    if self._uses_responses_api:
+                        token = chunk.get("delta", "") if chunk.get("type") == "response.output_text.delta" else ""
+                    else:
+                        delta = chunk.get("choices", [{}])[0].get("delta", {})
+                        token = delta.get("content", "")
                     if token:
                         yield token

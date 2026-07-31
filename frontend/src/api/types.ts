@@ -175,6 +175,8 @@ export interface CloudConfig {
   provider: string
   base_url: string
   model: string
+  api_mode: "chat_completions" | "responses"
+  instructions: string
   has_api_key: boolean
   api_key_masked: string
 }

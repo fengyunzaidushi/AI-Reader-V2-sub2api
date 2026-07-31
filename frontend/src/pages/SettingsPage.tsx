@@ -114,6 +114,8 @@ export default function SettingsPage() {
   const [cloudBaseUrl, setCloudBaseUrl] = useState("")
   const [cloudModel, setCloudModel] = useState("")
   const [cloudApiKey, setCloudApiKey] = useState("")
+  const [cloudApiMode, setCloudApiMode] = useState<"chat_completions" | "responses">("chat_completions")
+  const [cloudInstructions, setCloudInstructions] = useState("")
   const [cloudSaving, setCloudSaving] = useState(false)
   const [cloudValidating, setCloudValidating] = useState(false)
   const [cloudValidResult, setCloudValidResult] = useState<{ valid: boolean; error?: string; warning?: string } | null>(null)
@@ -214,6 +216,8 @@ export default function SettingsPage() {
         setCloudProvider(cfg.provider)
         setCloudBaseUrl(cfg.base_url)
         setCloudModel(cfg.model)
+        setCloudApiMode(cfg.api_mode ?? "chat_completions")
+        setCloudInstructions(cfg.instructions ?? "")
       })
       .catch(() => {})
   }, [])
@@ -239,14 +243,14 @@ export default function SettingsPage() {
     setCloudValidating(true)
     setCloudValidResult(null)
     try {
-      const res = await validateCloudApi(cloudBaseUrl, cloudApiKey, cloudProvider, cloudModel)
+      const res = await validateCloudApi(cloudBaseUrl, cloudApiKey, cloudProvider, cloudModel, cloudApiMode)
       setCloudValidResult(res)
     } catch {
       setCloudValidResult({ valid: false, error: "验证请求失败" })
     } finally {
       setCloudValidating(false)
     }
-  }, [cloudBaseUrl, cloudApiKey, cloudProvider, cloudModel])
+  }, [cloudBaseUrl, cloudApiKey, cloudProvider, cloudModel, cloudApiMode])
 
   const handleSaveCloud = useCallback(async () => {
     setCloudSaving(true)
@@ -257,6 +261,8 @@ export default function SettingsPage() {
         base_url: cloudBaseUrl,
         model: cloudModel,
         api_key: cloudApiKey,
+        api_mode: cloudApiMode,
+        instructions: cloudInstructions,
       })
       if (res.success) {
         setCloudSaveMsg(`已保存（密钥存储: ${res.storage}）`)
@@ -269,7 +275,7 @@ export default function SettingsPage() {
     } finally {
       setCloudSaving(false)
     }
-  }, [cloudProvider, cloudBaseUrl, cloudModel, cloudApiKey])
+  }, [cloudProvider, cloudBaseUrl, cloudModel, cloudApiKey, cloudApiMode, cloudInstructions])
 
   // Initiate switch: check running tasks, then show confirmation dialog
   const handleRequestSwitch = useCallback(async () => {
@@ -981,6 +987,33 @@ export default function SettingsPage() {
                         </div>
                       )
                     })()}
+
+                    <div>
+                      <span className="text-sm block mb-1.5">API 模式</span>
+                      <select
+                        className="w-full border rounded px-2 py-1.5 text-sm bg-background"
+                        value={cloudApiMode}
+                        onChange={(e) => {
+                          setCloudApiMode(e.target.value as "chat_completions" | "responses")
+                          setCloudValidResult(null)
+                        }}
+                        disabled={cloudProviders.find((p) => p.id === cloudProvider)?.api_format === "anthropic"}
+                      >
+                        <option value="chat_completions">Chat Completions（兼容模式）</option>
+                        <option value="responses">OpenAI Responses</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="text-sm block mb-1.5" htmlFor="cloud-instructions">自定义 Instructions</label>
+                      <textarea
+                        id="cloud-instructions"
+                        className="w-full min-h-24 border rounded px-2 py-1.5 text-sm bg-background resize-y"
+                        value={cloudInstructions}
+                        onChange={(e) => setCloudInstructions(e.target.value)}
+                        placeholder="可选：附加到每次 AI 请求的指令"
+                      />
+                    </div>
 
                     {/* API Key */}
                     <div>

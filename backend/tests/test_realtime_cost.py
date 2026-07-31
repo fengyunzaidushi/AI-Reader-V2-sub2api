@@ -194,6 +194,46 @@ async def test_openai_generate_returns_usage_with_format():
     assert usage.completion_tokens == 300
 
 
+@pytest.mark.asyncio
+async def test_openai_responses_generate_uses_instructions_and_parses_usage():
+    """Responses mode should use its native request and response fields."""
+    from src.infra.openai_client import OpenAICompatibleClient
+
+    mock_response = MagicMock()
+    mock_response.raise_for_status = MagicMock()
+    mock_response.json.return_value = {
+        "output_text": '{"events": []}',
+        "usage": {"input_tokens": 120, "output_tokens": 30, "total_tokens": 150},
+    }
+    client = OpenAICompatibleClient(
+        base_url="https://api.example.com/v1",
+        api_key="test-key",
+        model="test-model",
+        api_mode="responses",
+        instructions="Use concise Chinese.",
+    )
+
+    with patch.object(client, "_make_client") as mock_make:
+        mock_ctx = AsyncMock()
+        mock_ctx.__aenter__ = AsyncMock(return_value=mock_ctx)
+        mock_ctx.__aexit__ = AsyncMock(return_value=False)
+        mock_ctx.post = AsyncMock(return_value=mock_response)
+        mock_make.return_value = mock_ctx
+
+        result, usage = await client.generate(
+            system="Extract JSON.", prompt="Text.", format={"type": "object"}
+        )
+
+    assert result == {"events": []}
+    assert usage == LlmUsage(prompt_tokens=120, completion_tokens=30, total_tokens=150)
+    url = mock_ctx.post.await_args.args[0]
+    payload = mock_ctx.post.await_args.kwargs["json"]
+    assert url == "https://api.example.com/v1/responses"
+    assert payload["input"] == "Text."
+    assert "Use concise Chinese." in payload["instructions"]
+    assert payload["text"] == {"format": {"type": "json_object"}}
+
+
 def test_cost_accumulation_formula():
     """Cost accumulation should match the expected formula."""
     from src.services.cost_service import get_pricing

@@ -7,6 +7,7 @@ import platform
 import shutil
 import subprocess
 import time
+from typing import Literal
 
 import httpx
 from fastapi import APIRouter, HTTPException
@@ -209,6 +210,8 @@ class CloudConfigRequest(BaseModel):
     base_url: str
     model: str
     api_key: str
+    api_mode: Literal["chat_completions", "responses"] = "chat_completions"
+    instructions: str = ""
 
 
 class ValidateCloudRequest(BaseModel):
@@ -216,6 +219,7 @@ class ValidateCloudRequest(BaseModel):
     api_key: str
     provider: str = ""  # provider id，用于识别 Anthropic 等特殊格式
     model: str = ""  # 探测时使用的模型名；本地 OpenAI 兼容服务（LM Studio/vLLM）需要真实模型名
+    api_mode: Literal["chat_completions", "responses"] = "chat_completions"
 
 
 class SwitchModeRequest(BaseModel):
@@ -471,10 +475,10 @@ async def get_cloud_config():
     from src.infra.secret_store import load_api_key
 
     # Load provider/model/base_url from app_settings
-    config = {"provider": "", "base_url": "", "model": "", "has_api_key": False}
+    config = {"provider": "", "base_url": "", "model": "", "api_mode": "chat_completions", "instructions": "", "has_api_key": False}
     conn = await get_connection()
     try:
-        for key in ("cloud_provider", "cloud_base_url", "cloud_model"):
+        for key in ("cloud_provider", "cloud_base_url", "cloud_model", "cloud_api_mode", "cloud_instructions"):
             row = await conn.execute(
                 "SELECT value FROM app_settings WHERE key=?",
                 (key,),
@@ -515,6 +519,8 @@ async def save_cloud_config(req: CloudConfigRequest):
             ("cloud_provider", req.provider),
             ("cloud_base_url", req.base_url),
             ("cloud_model", req.model),
+            ("cloud_api_mode", req.api_mode),
+            ("cloud_instructions", req.instructions),
         ]:
             await conn.execute(
                 """INSERT INTO app_settings (key, value, updated_at)
@@ -536,6 +542,8 @@ async def save_cloud_config(req: CloudConfigRequest):
         api_key=effective_key,
         base_url=req.base_url,
         model=req.model,
+        api_mode=req.api_mode,
+        instructions=req.instructions,
     )
 
     # Re-detect context window for the new cloud config
@@ -589,14 +597,16 @@ async def validate_cloud_api(req: ValidateCloudRequest):
                     # Fallback：用最小化 completions 请求探测鉴权是否有效
                     # 优先用用户填的模型名（LM Studio 等本地服务严格校验模型存在性）
                     probe_model = req.model or "__probe__"
+                    endpoint = "/responses" if req.api_mode == "responses" else "/chat/completions"
+                    payload = (
+                        {"model": probe_model, "input": "hi", "max_output_tokens": 1}
+                        if req.api_mode == "responses"
+                        else {"model": probe_model, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}
+                    )
                     probe = await client.post(
-                        f"{base}/chat/completions",
+                        f"{base}{endpoint}",
                         headers={**headers, "Content-Type": "application/json"},
-                        json={
-                            "model": probe_model,
-                            "messages": [{"role": "user", "content": "hi"}],
-                            "max_tokens": 1,
-                        },
+                        json=payload,
                     )
                     if probe.status_code == 401:
                         return {"valid": False, "error": "API Key 无效（401 Unauthorized）"}
@@ -659,7 +669,7 @@ async def switch_llm_mode(req: SwitchModeRequest):
         conn = await get_connection()
         try:
             cloud_cfg: dict[str, str] = {}
-            for key in ("cloud_base_url", "cloud_model"):
+            for key in ("cloud_base_url", "cloud_model", "cloud_api_mode", "cloud_instructions"):
                 row = await conn.execute(
                     "SELECT value FROM app_settings WHERE key=?",
                     (key,),
@@ -675,6 +685,8 @@ async def switch_llm_mode(req: SwitchModeRequest):
             api_key=api_key,
             base_url=cloud_cfg.get("cloud_base_url", ""),
             model=cloud_cfg.get("cloud_model", ""),
+            api_mode=cloud_cfg.get("cloud_api_mode", "chat_completions"),
+            instructions=cloud_cfg.get("cloud_instructions", ""),
         )
 
     # Re-detect context window for the new mode/model
@@ -1189,15 +1201,20 @@ async def _check_openai() -> dict:
                 headers = {"Authorization": f"Bearer {config.LLM_API_KEY}"}
                 resp = await client.get(f"{base}/models", headers=headers)
                 if resp.status_code == 404:
-                    # 部分供应商（MiniMax 等）不实现 /models，用 completions 探测
+                    # 部分供应商（MiniMax 等）不实现 /models，用当前 API 模式探测。
+                    uses_responses = config.LLM_API_MODE == "responses"
                     probe = await client.post(
-                        f"{base}/chat/completions",
+                        f"{base}/responses" if uses_responses else f"{base}/chat/completions",
                         headers={**headers, "Content-Type": "application/json"},
-                        json={
-                            "model": "__probe__",
-                            "messages": [{"role": "user", "content": "hi"}],
-                            "max_tokens": 1,
-                        },
+                        json=(
+                            {"model": "__probe__", "input": "hi", "max_output_tokens": 1}
+                            if uses_responses
+                            else {
+                                "model": "__probe__",
+                                "messages": [{"role": "user", "content": "hi"}],
+                                "max_tokens": 1,
+                            }
+                        ),
                     )
                     result["api_available"] = probe.status_code != 401
                 else:
